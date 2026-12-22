@@ -1,0 +1,15 @@
+name: srtb_plugin_review_board
+display_name:
+  zh-CN: 审核认领看板
+  en: Review Board
+desc:
+  zh-CN: 稿件审核的认领、超时指派与计数。群里以「@审核」开头的消息登记一篇稿件，成员回复「认领」抢审，超时无人认领则按预设顺序轮流指派，并自动统计每个人的写稿数和审核数。
+  en: "Claiming, forced assignment and counting for article reviews. A message starting with the trigger registers an article, members claim it with a keyword, unclaimed articles rotate through a preset reviewer order, and authored and reviewed counts are kept per person."
+short_desc:
+  zh-CN: 稿件审核认领、指派与计数
+  en: Article review claiming, assignment and counts
+version: 0.1.1
+author: emmm2315
+repo: "https://github.com/emmm2315/srtb_plugin_review_board"
+support_platforms: [qq]
+shiritaibot_version: ">=0.2,<1"

@@ -1,0 +1,98 @@
+{
+  "groups": {
+    "type": "list",
+    "description": { "zh-CN": "启用的群号", "en": "Enabled groups" },
+    "hint": {
+      "zh-CN": "只在这些 QQ 群里生效，一行一个群号。留空 = 机器人所在的全部群。",
+      "en": "QQ group numbers, one per line. Leave empty to enable every group the bot is in."
+    },
+    "default": []
+  },
+  "trigger_words": {
+    "type": "list",
+    "description": { "zh-CN": "投稿触发词", "en": "Submission triggers" },
+    "hint": {
+      "zh-CN": "消息以触发词开头，且触发词后要有空格、标点等边界才登记稿件（例如「@审核 标题」）；在消息开头 @机器人 且未引用其他消息时可以省略开头的 @（例如「@机器人 审核」）。留空则不会登记新稿件。修改稿和闲聊一律不登记。",
+      "en": "A message registers an article only when it starts with one of these and the trigger is followed by whitespace, punctuation, or another boundary (for example \"@审核 title\"). The leading @ may be dropped when mentioning the bot at the start of a non-reply message. Leaving this empty disables submissions. Revisions and chatter are never registered."
+    },
+    "default": ["@审核"]
+  },
+  "claim_words": {
+    "type": "list",
+    "description": { "zh-CN": "认领词", "en": "Claim words" },
+    "hint": {
+      "zh-CN": "整条消息就是一个认领词（忽略首尾空白和结尾标点）才算认领，并且只在群里有待认领稿件时生效。留空或仅含标点时使用默认词「认领」。",
+      "en": "A message counts as a claim only when it consists of exactly one of these words (surrounding spaces and trailing punctuation are ignored), and only while an article is unclaimed. Leave empty or punctuation-only to use the default word \"认领\"."
+    },
+    "default": ["认领", "我认领", "我来认领", "认领了"]
+  },
+  "revision_words": {
+    "type": "list",
+    "description": { "zh-CN": "修改稿关键词", "en": "Revision keywords" },
+    "hint": {
+      "zh-CN": "触发消息里出现其中任何一个词就不登记，避免修改稿被算成新稿。",
+      "en": "A trigger message containing any of these words is not registered, so revisions are not counted as new articles."
+    },
+    "default": ["修改稿", "二稿", "三稿", "终稿", "修订版", "返修稿"]
+  },
+  "reviewers": {
+    "type": "template_list",
+    "description": { "zh-CN": "强制审核顺序", "en": "Forced review order" },
+    "hint": {
+      "zh-CN": "超过认领时限仍无人认领时，按这个顺序轮流指派（跳过笔者）并 @ 到人。重复的 QQ 号会自动去重；留空则只提醒、不指派。",
+      "en": "When an article is still unclaimed after the time limit, reviewers are assigned in this order (skipping the author) and mentioned. Duplicate QQ numbers are deduplicated; leave empty to only remind without assigning."
+    },
+    "templates": {
+      "reviewer": {
+        "name": "审核人 / Reviewer",
+        "display_item": "name",
+        "items": {
+          "qq": {
+            "type": "string",
+            "description": { "zh-CN": "QQ 号", "en": "QQ number" },
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "description": { "zh-CN": "称呼", "en": "Display name" },
+            "hint": {
+              "zh-CN": "统计和 @ 时显示的名字；留空用群名片。",
+              "en": "Name shown in stats and mentions; leave empty to use the group card."
+            },
+            "default": ""
+          }
+        }
+      }
+    },
+    "default": []
+  },
+  "claim_minutes": {
+    "type": "int",
+    "description": { "zh-CN": "认领时限（分钟）", "en": "Claim time limit (minutes)" },
+    "hint": {
+      "zh-CN": "登记稿件后这么久没人认领，就按强制审核顺序指派。",
+      "en": "After an article is registered, wait this long before assigning a reviewer in order."
+    },
+    "slider": { "min": 1, "max": 720, "step": 1 },
+    "default": 30
+  },
+  "attach_minutes": {
+    "type": "int",
+    "description": { "zh-CN": "稿件关联窗口（分钟）", "en": "File lookup window (minutes)" },
+    "hint": {
+      "zh-CN": "登记时，往前这么久之内笔者发过的最后一个群文件算作这篇稿件，文件名（去掉扩展名）当标题；触发词后面写了文字则优先用文字。不解析文件内容，所以 docx、pdf、图片都不影响。",
+      "en": "The author's last group file sent within this window before the trigger counts as the article, and its name (without extension) becomes the title. Text typed after the trigger wins. File contents are never read."
+    },
+    "slider": { "min": 1, "max": 120, "step": 1 },
+    "default": 15
+  },
+  "timezone": {
+    "type": "string",
+    "description": { "zh-CN": "时区", "en": "Time zone" },
+    "hint": {
+      "zh-CN": "认领时限和按月统计使用的时区，默认 Asia/Shanghai。",
+      "en": "Time zone for claim deadlines and monthly stats. Defaults to Asia/Shanghai."
+    },
+    "default": "Asia/Shanghai"
+  }
+}
