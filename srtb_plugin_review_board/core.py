@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from collections import deque
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -25,6 +25,8 @@ STATE_VERSION = 2
 TITLE_MAX = 40
 # 已处理的关键消息（提交、认领、文件）最多记这么多条，用于重载后的幂等处理。
 HANDLED_LIMIT = 3000
+# 仅在这个时间窗内把同 message_id 当作重放，避免协议端重启/清库复用 ID 时误吞新消息。
+REPLAY_WINDOW_SECONDS = 600
 
 # 触发词和标题之间的分隔符。《》“”保留原样；成对括号仅在完整包裹整个标题时剥离。
 LEAD = " \t\r\n:：，,。.、-—－~～"
@@ -64,6 +66,13 @@ def parse(value: str) -> datetime:
 
 def remaining(deadline: str, current: datetime) -> timedelta:
     return parse(deadline) - current
+
+
+def within_replay_window(
+    recorded_iso: str, current_ts: float, window: float = REPLAY_WINDOW_SECONDS
+) -> bool:
+    """判断消息时间戳与已记录稿件时间是否在重放判定窗内。"""
+    return abs(current_ts - parse(recorded_iso).timestamp()) <= window
 
 
 def month_scope(token: str, current: datetime) -> str | None:
@@ -321,8 +330,7 @@ class Board:
                 if scope not in self.cursor and group in self.cursor:
                     self.cursor[scope] = self.cursor[group]
             self.articles[str(article.get("id") or key)] = article
-        self._handled: dict[str, deque[str]] = {}
-        self._handled_sets: dict[str, set[str]] = {}
+        self._handled: dict[str, OrderedDict[str, float]] = {}
         self._load_handled(state.get("handled"))
         self._load_handled(handled_state)
 
@@ -334,11 +342,18 @@ class Board:
         elif isinstance(raw, dict):
             buckets = raw.get("buckets") if isinstance(raw.get("buckets"), dict) else raw
             for items in buckets.values():
-                if not isinstance(items, list):
-                    continue
-                for key in items:
-                    if isinstance(key, str) and key:
-                        self.mark_handled(key)
+                if isinstance(items, list):
+                    for key in items:
+                        if isinstance(key, str) and key:
+                            self.mark_handled(key)
+                elif isinstance(items, dict):
+                    for key, ts in items.items():
+                        if isinstance(key, str) and key:
+                            try:
+                                stamp_ts = float(ts)
+                            except (TypeError, ValueError):
+                                stamp_ts = 0.0
+                            self.mark_handled(key, stamp_ts)
 
     @property
     def handled(self) -> list[str]:
@@ -355,11 +370,27 @@ class Board:
     def dump_handled(self) -> dict:
         return {
             "v": STATE_VERSION,
-            "buckets": {action: list(bucket) for action, bucket in self._handled.items() if bucket},
+            "buckets": {action: dict(bucket) for action, bucket in self._handled.items() if bucket},
         }
 
     def dump(self) -> dict:
         return {**self.dump_state(), "handled": self.handled}
+
+    def snapshot(self) -> tuple:
+        """轻量快照，供写库失败时整体回滚内存状态。"""
+        return (
+            dict(self.seq),
+            dict(self.cursor),
+            {k: dict(v) for k, v in self.articles.items()},
+            {action: OrderedDict(bucket) for action, bucket in self._handled.items()},
+        )
+
+    def restore(self, snap: tuple) -> None:
+        seq, cursor, articles, handled = snap
+        self.seq = seq
+        self.cursor = cursor
+        self.articles = articles
+        self._handled = handled
 
     @staticmethod
     def key(scope: str, n: int) -> str:
@@ -434,51 +465,38 @@ class Board:
             if a.get("file_message_id") and (scope is None or self.scope_of(a) == scope)
         }
 
-    def is_handled(self, key: str) -> bool:
+    def is_handled(
+        self, key: str, *, now_ts: float | None = None, window: float = REPLAY_WINDOW_SECONDS
+    ) -> bool:
         if not key:
             return False
-        seen = self._handled_sets.get(_handled_action(key))
-        return bool(seen and key in seen)
+        bucket = self._handled.get(_handled_action(key))
+        if not bucket or key not in bucket:
+            return False
+        recorded = bucket[key]
+        if now_ts is None or recorded == 0.0:
+            return True
+        return abs(now_ts - recorded) <= window
 
-    def record_handled(self, key: str) -> tuple[bool, str | None]:
-        """按动作分桶记录一次已处理键，返回 ``(是否新增, 被淘汰的旧键或 None)``。"""
+    def mark_handled(
+        self, key: str, ts: float = 0.0, *, window: float = REPLAY_WINDOW_SECONDS
+    ) -> bool:
+        """按动作分桶记录一次已处理键；窗内已存在时返回 False，过期复用时刷新时间戳。"""
         if not key:
-            return False, None
+            return False
         action = _handled_action(key)
-        bucket = self._handled.setdefault(action, deque())
-        seen = self._handled_sets.setdefault(action, set())
-        if key in seen:
-            return False, None
-        bucket.append(key)
-        seen.add(key)
-        evicted = None
+        bucket = self._handled.setdefault(action, OrderedDict())
+        if key in bucket:
+            recorded = bucket[key]
+            if ts == 0.0 or recorded == 0.0 or abs(ts - recorded) <= window:
+                return False
+            bucket[key] = ts
+            bucket.move_to_end(key)
+            return True
+        bucket[key] = ts
         if len(bucket) > HANDLED_LIMIT:
-            evicted = bucket.popleft()
-            seen.discard(evicted)
-        return True, evicted
-
-    def revert_handled(self, key: str, evicted: str | None = None) -> None:
-        """写库失败时回退一次 ``record_handled``，尽量恢复被淘汰的队首键。"""
-        if not key:
-            return
-        action = _handled_action(key)
-        bucket = self._handled.get(action)
-        seen = self._handled_sets.get(action)
-        if bucket is None or seen is None or key not in seen:
-            return
-        seen.discard(key)
-        if bucket and bucket[-1] == key:
-            bucket.pop()
-        else:
-            bucket.remove(key)
-        if evicted and evicted not in seen:
-            bucket.appendleft(evicted)
-            seen.add(evicted)
-
-    def mark_handled(self, key: str) -> bool:
-        """记录一次已处理动作；已经处理过时返回 False，并保持原来的顺序。"""
-        added, _ = self.record_handled(key)
-        return added
+            bucket.popitem(last=False)
+        return True
 
     def peek_forced(self, scope: str, order: list[str], author: str) -> tuple[str, int]:
         """预览下一个不是笔者的人及新游标，不修改状态；无人可选时返回 ``("", 当前游标)``。"""

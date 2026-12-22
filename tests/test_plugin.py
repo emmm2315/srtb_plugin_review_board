@@ -130,14 +130,14 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
 
         event = await self.submit()
         self.assertTrue(event.is_stopped, "触发消息不应再交给模型")
-        (announce,) = self.sent_texts()
+        (announce,) = self.replies()
+        self.assertEqual(self.sent_groups(), [])
         self.assertIn("新稿件 #1：《科普第1期》", announce)
         self.assertIn("笔者：甲", announce)
         self.assertIn("回复「认领」认领审核", announce)
         self.assertNotIn("指派", announce)  # 还没配置强制审核顺序
 
         (article,) = self.articles()
-        self.assertTrue(article["announce_message_id"])
         self.assertEqual((article["status"], article["author"], article["author_name"]), (core.OPEN, AUTHOR, "甲"))
         self.assertEqual((article["source"], article["file_name"], article["title"]), ("file", "科普第1期.docx", "科普第1期"))
         self.assertEqual(article["deadline"][:16], (core.now(self.plugin._zone) + timedelta(minutes=30)).isoformat()[:16])
@@ -255,7 +255,7 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         await self.submit(mid="same")
         event = await self.submit(mid="same")  # 同一条消息被协议端重发
         self.assertTrue(event.is_stopped)
-        self.assertEqual((len(self.articles()), len(self.sent_texts())), (1, 1))
+        self.assertEqual((len(self.articles()), len(self.replies())), (1, 1))
 
     async def test_redelivered_trigger_after_restart_registers_once(self):
         await self.submit(mid="same")
@@ -263,7 +263,26 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         event = await self.submit(mid="same")
         self.assertTrue(event.is_stopped)
-        self.assertEqual((len(self.articles()), len(self.sent_texts()), len(self.replies())), (1, 0, 0))
+        self.assertEqual((len(self.articles()), len(self.replies())), (1, 0))
+
+    async def test_reused_message_id_after_replay_window_is_not_dropped(self):
+        await self.submit(text="@审核 旧稿", mid="reused-id")
+        old_time = core.now(self.plugin._zone) - timedelta(seconds=core.REPLAY_WINDOW_SECONDS + 120)
+        article = self.articles()[0]
+        article["time"] = core.stamp(old_time)
+        state = self.host.kv["srtb_plugin_review_board:state"]
+        state["articles"][article["id"]]["time"] = article["time"]
+        handled = self.host.kv["srtb_plugin_review_board:handled"]
+        handled["buckets"]["submit"][core.action_key("submit", harness.ADAPTER, harness.GROUP, "reused-id")] = (
+            old_time.timestamp()
+        )
+
+        await self.restart()
+        self.clear_sent()
+        event = await self.submit(text="@审核 新稿", mid="reused-id")
+        self.assertTrue(event.is_stopped)
+        self.assertEqual([a["title"] for a in self.articles()], ["旧稿", "新稿"])
+        self.assertIn("新稿件 #2：《新稿》", self.replies()[-1])
 
     async def test_disabled_group_ignores_everything(self):
         await self.restart(groups=["20002"])
@@ -320,14 +339,15 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         article = self.articles()[0]
         self.clear_sent()
         self.host.platform_.status = "connecting"
-        await self.plugin._assign(article["id"])
+        retry = await self.plugin._assign(article["id"])
+        self.assertEqual(retry, 30)
         self.assertEqual(article["status"], core.OPEN)
-        self.assertIn(article["id"], self.plugin._tasks)
         self.assertEqual(self.sent_groups(), [])
         self.assertEqual(self.plugin._board.cursor.get(core.scope_key(harness.ADAPTER, harness.GROUP), 0), 0)
 
         self.host.platform_.status = "connected"
-        await self.plugin._assign(article["id"], attempt=1)
+        retry = await self.plugin._assign(article["id"], attempt=1)
+        self.assertIsNone(retry)
         self.assertEqual((article["status"], article["reviewer"]), (core.ASSIGNED, B))
         self.assertEqual(len(self.sent_groups()), 1)
 
@@ -467,6 +487,7 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
     async def test_withdraw_without_number_requires_number_when_multiple_active(self):
         await self.submit(text="@审核 第一篇")
         await self.submit(text="@审核 第二篇")
+        self.clear_sent()
         _, replies = await self.command("/审核 撤回", AUTHOR, name="甲")
         self.assertIn("请指定编号", replies[0])
         self.assertEqual(len(self.articles()), 2)
@@ -574,10 +595,10 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new["file_name"], "新稿.docx")
         self.assertEqual(new["file_message_id"], event.message_id)
 
-    async def test_quote_must_match_an_open_article_and_supports_announcement_and_file(self):
+    async def test_quote_must_match_an_open_article_and_supports_file(self):
         await self.hear("", AUTHOR, name="甲", mid="f1", segments=[harness.file_segment("第一篇.docx")])
-        await self.submit(text="@审核 第一篇")
-        await self.submit(text="@审核 第二篇")
+        await self.submit(text="@审核 第一篇", mid="t1")
+        await self.submit(text="@审核 第二篇", mid="t2")
         first, second = self.articles()
         self.clear_sent()
 
@@ -592,22 +613,22 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不是当前待认领的稿件", reply)
         self.assertEqual([a["status"] for a in self.articles()], [core.OPEN, core.OPEN])
 
-        # 引用机器人公告认领 #1
+        # 引用群文件消息认领 #1
         event = await self.hear(
             "认领",
             B,
             name="乙",
-            segments=[{"type": "reply", "data": {"id": first["announce_message_id"]}}],
+            segments=[{"type": "reply", "data": {"id": "f1"}}],
         )
         self.assertTrue(event.is_stopped)
         self.assertEqual(first["reviewer"], B)
 
-        # 再次引用已被认领的 #1 的文件消息，给出明确状态提示。
+        # 再次引用已被认领的 #1 的触发消息，给出明确状态提示。
         event = await self.hear(
             "认领",
             C,
             name="丙",
-            segments=[{"type": "reply", "data": {"id": "f1"}}],
+            segments=[{"type": "reply", "data": {"id": "t1"}}],
         )
         self.assertTrue(event.is_stopped)
         self.assertIn("#1《第一篇》当前审核人为 乙（已认领）", self.replies()[-1])
@@ -621,6 +642,31 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.is_stopped)
         self.assertEqual(self.host.kv, {})
         self.assertFalse(self.plugin._board.is_handled("claim:main:10001:chatter-claim"))
+
+    async def test_quote_after_claim_and_done_still_reports_article_status(self):
+        await self.submit(text="@审核 状态稿", mid="status-trigger")
+        await self.hear("认领", B, name="乙")
+        self.clear_sent()
+
+        event = await self.hear(
+            "认领",
+            C,
+            name="丙",
+            segments=[{"type": "reply", "data": {"id": "status-trigger"}}],
+        )
+        self.assertTrue(event.is_stopped)
+        self.assertIn("#1《状态稿》当前审核人为 乙（已认领）", self.replies()[-1])
+
+        await self.command("/审核 完成", B, name="乙")
+        self.clear_sent()
+        event = await self.hear(
+            "认领",
+            C,
+            name="丙",
+            segments=[{"type": "reply", "data": {"id": "status-trigger"}}],
+        )
+        self.assertTrue(event.is_stopped)
+        self.assertIn("#1《状态稿》已经审核完成", self.replies()[-1])
 
     async def test_save_failure_rolls_back_memory_state(self):
         original = self.host.kv_put
@@ -760,7 +806,7 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
                 await self.restart(claim_words=bad_words)
                 self.clear_sent()
                 await self.submit()
-                self.assertIn("回复「认领」认领审核", self.sent_texts()[-1])
+                self.assertIn("回复「认领」认领审核", self.replies()[-1])
                 event = await self.hear("认领", B, name="乙")
                 self.assertTrue(event.is_stopped)
                 self.assertEqual(self.articles()[-1]["reviewer"], B)
@@ -799,7 +845,7 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
 
         set_instance_locale("en")
         await self.submit(text="@审核 Hello")
-        self.assertIn("New article #1: Hello", self.sent_texts()[-1])
+        self.assertIn("New article #1: Hello", self.replies()[-1])
         _, replies = await self.command("/review todo", B)
         self.assertIn("Unfinished articles (1)", replies[0])
 

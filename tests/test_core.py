@@ -265,23 +265,28 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(len(board.handled), core.HANDLED_LIMIT)
         self.assertFalse(board.is_handled("claim-once"))
 
-    def test_handled_buckets_are_isolated_and_revertible(self):
+    def test_handled_buckets_are_isolated_windowed_and_snapshot_restorable(self):
         board = core.Board()
-        board.mark_handled("submit:main:g:s0")
+        board.mark_handled("submit:main:g:s0", 1000.0)
         for index in range(core.HANDLED_LIMIT + 5):
-            board.mark_handled(f"claim:main:g:c{index}")
-        self.assertTrue(board.is_handled("submit:main:g:s0"))
+            board.mark_handled(f"claim:main:g:c{index}", 1000.0 + index)
+        self.assertTrue(board.is_handled("submit:main:g:s0", now_ts=1200.0))
+        # 超出重放时间窗后，同 ID 复用不再判重，且重新记录会刷新时间戳。
+        self.assertFalse(board.is_handled("submit:main:g:s0", now_ts=1000.0 + core.REPLAY_WINDOW_SECONDS + 1))
+        self.assertTrue(board.mark_handled("submit:main:g:s0", 2000.0))
+        self.assertTrue(board.is_handled("submit:main:g:s0", now_ts=2100.0))
 
-        added, evicted = board.record_handled("claim:main:g:last")
-        self.assertTrue(added)
-        self.assertIsNotNone(evicted)
-        board.revert_handled("claim:main:g:last", evicted)
-        self.assertFalse(board.is_handled("claim:main:g:last"))
-        self.assertTrue(board.is_handled(evicted))
+        snap = board.snapshot()
+        board.mark_handled("claim:main:g:temp", 2000.0)
+        board.restore(snap)
+        self.assertFalse(board.is_handled("claim:main:g:temp", now_ts=2000.0))
 
         restored = core.Board(board.dump_state(), board.dump_handled())
-        self.assertTrue(restored.is_handled("submit:main:g:s0"))
-        self.assertTrue(restored.is_handled(evicted))
+        self.assertTrue(restored.is_handled("submit:main:g:s0", now_ts=2100.0))
+        self.assertFalse(restored.is_handled("submit:main:g:s0", now_ts=2000.0 + core.REPLAY_WINDOW_SECONDS + 1))
+
+        self.assertTrue(core.within_replay_window("2026-12-10T10:00:00+08:00", core.parse("2026-12-10T10:05:00+08:00").timestamp()))
+        self.assertFalse(core.within_replay_window("2026-12-10T10:00:00+08:00", core.parse("2026-12-10T10:15:00+08:00").timestamp()))
 
     def test_find_by_quote_peek_forced_and_mixed_article_numbers(self):
         board = core.Board()

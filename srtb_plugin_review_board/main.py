@@ -48,6 +48,13 @@ def _is_group_id(group: str) -> bool:
     return bool(group) and group.isascii() and group.isdecimal()
 
 
+def _event_ts(event: MessageEvent, now: datetime) -> float:
+    raw_time = event.raw.get("time") if isinstance(event.raw, dict) else None
+    if isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool) and raw_time > 0:
+        return float(raw_time)
+    return now.timestamp()
+
+
 def _cache_put(cache: OrderedDict, key, value, limit: int) -> None:
     cache[key] = value
     cache.move_to_end(key)
@@ -88,6 +95,14 @@ class ReviewBoard(Plugin):
         state = await self.get_kv_data("state", None)
         handled = await self.get_kv_data("handled", None)
         self._board = core.Board(state, handled)
+        self._validate_config()
+        enabled_open = [article for article in self._board.open_all() if self._enabled(article["group"])]
+        self.logger.log(self.t("logStarted", open=len(enabled_open)))
+        # 重载或重启前挂起的认领时限接着计时（跳过已禁用的群）。
+        for article in enabled_open:
+            self._schedule(article["id"], STARTUP_GRACE)
+
+    def _validate_config(self) -> None:
         for group in self._words("groups"):
             if not _is_group_id(group):
                 self.logger.warning(self.t("logInvalidGroup", group=group))
@@ -107,11 +122,6 @@ class ReviewBoard(Plugin):
                 self.logger.warning(self.t("logDuplicateReviewer", qq=qq))
             else:
                 seen_reviewers.add(qq)
-        enabled_open = [article for article in self._board.open_all() if self._enabled(article["group"])]
-        self.logger.log(self.t("logStarted", open=len(enabled_open)))
-        # 重载或重启前挂起的认领时限接着计时（跳过已禁用的群）。
-        for article in enabled_open:
-            self._schedule(article["id"], STARTUP_GRACE)
 
     async def terminate(self) -> None:
         tasks, self._tasks = list(self._tasks.values()), {}
@@ -119,18 +129,26 @@ class ReviewBoard(Plugin):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _persist(self, *, state: bool = False, handled: bool = False) -> None:
+    async def _commit(self, snap: tuple, *, state: bool = False, handled: bool = False) -> None:
+        """持久化变更；写库失败时从 ``snap`` 整体回滚内存状态。"""
+        if not state and not handled:
+            return
         if state:
-            await self.put_kv_data("state", self._board.dump_state())
+            try:
+                await self.put_kv_data("state", self._board.dump_state())
+            except Exception:
+                self._board.restore(snap)
+                raise
         if handled:
             try:
                 await self.put_kv_data("handled", self._board.dump_handled())
-            except Exception as error:  # noqa: BLE001 - state 已落盘时不让上层误回滚
+            except Exception as error:  # noqa: BLE001 - state 已落盘时不误回滚
                 if not state:
+                    self._board.restore(snap)
                     raise
                 self.logger.warning(self.t("logHandledSaveFailed", error=type(error).__name__))
 
-    # ------------------------------------------------------------------ 配置
+    # ------------------------------------------------------------------ 配置与成员
 
     def _words(self, key: str) -> list[str]:
         return [str(word).strip() for word in self.config.get(key) or [] if str(word).strip()]
@@ -168,7 +186,9 @@ class ReviewBoard(Plugin):
     def _scope(adapter: str, group: str) -> str:
         return core.scope_key(adapter, group)
 
-    def _name(self, adapter: str, group: str, qq: str, fallback: str = "", reviewers: dict[str, str] | None = None) -> str:
+    def _name(
+        self, adapter: str, group: str, qq: str, fallback: str = "", reviewers: dict[str, str] | None = None
+    ) -> str:
         """显示名：配置里的称呼 > 群里见过的名片 > 调用方给的名字 > QQ 号。"""
         configured = (self._reviewer_map() if reviewers is None else reviewers).get(qq, "")
         return configured or _cache_get(self._names, (adapter, group, qq)) or fallback or qq
@@ -242,9 +262,7 @@ class ReviewBoard(Plugin):
     @hook.message_type(MessageType.GROUP)
     @hook.platform(Platform.QQ)
     async def on_message(self, event: MessageEvent):
-        if event.platform != "qq":  # 官方 QQ 机器人渠道拿不到消息段，也不支持 @
-            return
-        if not self._enabled(event.group_id):
+        if event.platform != "qq" or not self._enabled(event.group_id):
             return
         if not self._fresh(event.adapter, event.group_id, event.message_id):
             event.stop_event()
@@ -282,39 +300,76 @@ class ReviewBoard(Plugin):
         self_id = str(getattr(self.context.get_platform(event.adapter), "self_id", "") or "")
         return core.leading_mentions_bot(event.segments, self_id)
 
+    def _build_article(
+        self,
+        event: MessageEvent,
+        scope: str,
+        n: int,
+        trigger: str,
+        file: dict | None,
+        now: datetime,
+        minutes: int,
+    ) -> dict:
+        typed = core.title_from_text(event.text, trigger)
+        extracted = core.file_title(file["name"]) if file else ""
+        if typed:
+            title, title_from = typed, "text"
+        elif extracted:
+            title, title_from = extracted, "file"
+        else:
+            title, title_from = self.t("unnamed"), "none"
+        return {
+            "id": core.Board.key(scope, n),
+            "scope": scope,
+            "n": n,
+            "group": event.group_id,
+            "adapter": event.adapter,
+            "session": event.session,
+            "author": event.sender_id,
+            "author_name": self._name(
+                event.adapter, event.group_id, event.sender_id, event.sender_name
+            ),
+            "title": title,
+            "title_from": title_from,
+            "source": "file" if file else "text",
+            "file_name": file["name"] if file else "",
+            "file_message_id": file["message_id"] if file else "",
+            "message_id": event.message_id,
+            "time": core.stamp(now),
+            "deadline": core.stamp(now + timedelta(minutes=minutes)),
+            "status": core.OPEN,
+            "via": "",
+            "reviewer": "",
+            "reviewer_name": "",
+            "reviewed_at": "",
+            "done_at": "",
+        }
+
     async def _submit(self, event: MessageEvent, trigger: str, file_name: str, now: datetime) -> None:
         scope = self._scope(event.adapter, event.group_id)
+        msg_ts = _event_ts(event, now)
         event_key = core.action_key("submit", event.adapter, event.group_id, event.message_id)
         file_key = core.action_key("file", event.adapter, event.group_id, event.message_id) if file_name else ""
         word = core.revision_word(event.text, self._words("revision_words"), trigger=trigger)
         minutes = self._minutes("claim_minutes")
         article = None
-        new_recent = None
         async with self._lock:
-            if event_key and self._board.is_handled(event_key):
+            if event_key and self._board.is_handled(event_key, now_ts=msg_ts):
                 return
-            if self._board.find_by_message(event.message_id, scope=scope):
-                added, evicted = self._board.record_handled(event_key)
-                if added:
-                    try:
-                        await self._persist(handled=True)
-                    except Exception:
-                        self._board.revert_handled(event_key, evicted)
-                        raise
+            existing = self._board.find_by_message(event.message_id, scope=scope)
+            if existing is not None and core.within_replay_window(existing["time"], msg_ts):
+                snap = self._board.snapshot()
+                if self._board.mark_handled(event_key, msg_ts):
+                    await self._commit(snap, handled=True)
                 return
-            submit_added, submit_evicted = self._board.record_handled(event_key)
+            snap = self._board.snapshot()
+            submit_added = self._board.mark_handled(event_key, msg_ts)
             if word:
                 # 修改稿被跳过的结论持久记录，但绝不把附带文件放进 _recent，以免污染后续新稿。
-                if submit_added:
-                    try:
-                        await self._persist(handled=True)
-                    except Exception:
-                        self._board.revert_handled(event_key, submit_evicted)
-                        raise
+                await self._commit(snap, handled=submit_added)
             else:
-                file_added, file_evicted = (False, None)
-                if file_name:
-                    new_recent = {
+                new_recent = (
+                    {
                         "scope": scope,
                         "group": event.group_id,
                         "user": event.sender_id,
@@ -322,61 +377,15 @@ class ReviewBoard(Plugin):
                         "name": file_name,
                         "time": now,
                     }
-                    file = new_recent
-                    file_added, file_evicted = self._board.record_handled(file_key)
-                else:
-                    file = self._recent_file(event, now, scope)
-                typed = core.title_from_text(event.text, trigger)
-                extracted = core.file_title(file["name"]) if file else ""
-                if typed:
-                    title, title_from = typed, "text"
-                elif extracted:
-                    title, title_from = extracted, "file"
-                else:
-                    title, title_from = self.t("unnamed"), "none"
-                prev_seq = self._board.seq.get(scope)
+                    if file_name
+                    else None
+                )
+                file = new_recent if new_recent is not None else self._recent_file(event, now, scope)
+                file_added = self._board.mark_handled(file_key, msg_ts) if file_name else False
                 n = self._board.next_number(scope)
-                article = {
-                    "id": core.Board.key(scope, n),
-                    "scope": scope,
-                    "n": n,
-                    "group": event.group_id,
-                    "adapter": event.adapter,
-                    "session": event.session,
-                    "author": event.sender_id,
-                    "author_name": self._name(
-                        event.adapter, event.group_id, event.sender_id, event.sender_name
-                    ),
-                    "title": title,
-                    "title_from": title_from,
-                    "source": "file" if file else "text",
-                    "file_name": file["name"] if file else "",
-                    "file_message_id": file["message_id"] if file else "",
-                    "message_id": event.message_id,
-                    "announce_message_id": "",
-                    "time": core.stamp(now),
-                    "deadline": core.stamp(now + timedelta(minutes=minutes)),
-                    "status": core.OPEN,
-                    "via": "",
-                    "reviewer": "",
-                    "reviewer_name": "",
-                    "reviewed_at": "",
-                    "done_at": "",
-                }
+                article = self._build_article(event, scope, n, trigger, file, now, minutes)
                 self._board.add(article)
-                try:
-                    await self._persist(state=True, handled=submit_added or file_added)
-                except Exception:
-                    self._board.remove(article["id"])
-                    if prev_seq is None:
-                        self._board.seq.pop(scope, None)
-                    else:
-                        self._board.seq[scope] = prev_seq
-                    if file_added:
-                        self._board.revert_handled(file_key, file_evicted)
-                    if submit_added:
-                        self._board.revert_handled(event_key, submit_evicted)
-                    raise
+                await self._commit(snap, state=True, handled=submit_added or file_added)
                 if new_recent is not None:
                     self._recent.append(new_recent)
         if word:
@@ -385,54 +394,23 @@ class ReviewBoard(Plugin):
             return
         assert article is not None
         self._schedule(article["id"])
-        self.logger.log(self.t("logSubmitted", n=n, title=title, name=article["author_name"]))
+        self.logger.log(self.t("logSubmitted", n=article["n"], title=article["title"], name=article["author_name"]))
         # 没有可指派的审核人时，公告里不提指派。
         template = (
             "submitAnnounce"
             if [qq for qq, _ in self._reviewers() if qq != event.sender_id]
             else "submitAnnounceFree"
         )
-        text = self.t(
-            template,
-            n=n,
-            title=title,
-            author=article["author_name"],
-            claim=self._claim_word(),
-            minutes=minutes,
+        await event.send(
+            self.t(
+                template,
+                n=article["n"],
+                title=article["title"],
+                author=article["author_name"],
+                claim=self._claim_word(),
+                minutes=minutes,
+            )
         )
-        await self._announce(event, article, text)
-
-    async def _announce(self, event: MessageEvent, article: dict, text: str) -> None:
-        """发出新稿公告，尽量保存协议端返回的 message_id 以便群友引用公告直接认领。"""
-        announce_mid = ""
-        platform = self.context.get_platform(article["adapter"])
-        if platform is not None and _is_group_id(article["group"]):
-            try:
-                receipt = await platform.call(
-                    "send_group_msg",
-                    {
-                        "group_id": int(article["group"]),
-                        "message": [{"type": "text", "data": {"text": text}}],
-                    },
-                )
-                if isinstance(receipt, dict) and receipt.get("message_id") is not None:
-                    announce_mid = str(receipt["message_id"])
-            except Exception as error:  # noqa: BLE001 - 直发失败时退回宿主发送队列
-                self.logger.warning(self.t("logAnnounceFailed", error=type(error).__name__))
-                await event.send(text)
-        else:
-            await event.send(text)
-        if announce_mid:
-            async with self._lock:
-                live = self._board.get(article["id"])
-                if live is not None:
-                    previous = live.get("announce_message_id", "")
-                    live["announce_message_id"] = announce_mid
-                    try:
-                        await self._persist(state=True)
-                    except Exception:
-                        live["announce_message_id"] = previous
-                        self.logger.warning(self.t("logAnnounceFailed", error="SaveError"))
 
     def _recent_file(self, event: MessageEvent, now: datetime, scope: str) -> dict | None:
         """往前 ``attach_minutes`` 内笔者发的最后一个群文件；已经用在别的稿件上的不重复用。"""
@@ -450,48 +428,38 @@ class ReviewBoard(Plugin):
     async def _record_file(
         self, event: MessageEvent, file: str, now: datetime, *, attach_late: bool
     ) -> None:
-        """记录文件消息；同一文件消息被重放时直接忽略。"""
+        """记录文件消息；同一文件消息在重放窗内被重发时直接忽略。"""
         scope = self._scope(event.adapter, event.group_id)
+        msg_ts = _event_ts(event, now)
         event_key = core.action_key("file", event.adapter, event.group_id, event.message_id)
         async with self._lock:
-            if event_key and self._board.is_handled(event_key):
+            if event_key and self._board.is_handled(event_key, now_ts=msg_ts):
                 return
-            handled_added, evicted = self._board.record_handled(event_key)
-            entry = {
-                "scope": scope,
-                "group": event.group_id,
-                "user": event.sender_id,
-                "message_id": event.message_id,
-                "name": file,
-                "time": now,
-            }
-            target, before = (self._attach_late(scope, event, file, now) if attach_late else (None, None))
-            state_changed = target is not None
-            if state_changed or handled_added:
-                try:
-                    await self._persist(state=state_changed, handled=handled_added)
-                except Exception:
-                    if target is not None and before is not None:
-                        target.clear()
-                        target.update(before)
-                    if handled_added:
-                        self._board.revert_handled(event_key, evicted)
-                    raise
-            self._recent.append(entry)
+            snap = self._board.snapshot()
+            handled_added = self._board.mark_handled(event_key, msg_ts)
+            state_changed = attach_late and self._attach_late(scope, event, file, now)
+            await self._commit(snap, state=state_changed, handled=handled_added)
+            self._recent.append(
+                {
+                    "scope": scope,
+                    "group": event.group_id,
+                    "user": event.sender_id,
+                    "message_id": event.message_id,
+                    "name": file,
+                    "time": now,
+                }
+            )
 
-    def _attach_late(
-        self, scope: str, event: MessageEvent, file: str, now: datetime
-    ) -> tuple[dict | None, dict | None]:
+    def _attach_late(self, scope: str, event: MessageEvent, file: str, now: datetime) -> bool:
         cutoff = now - timedelta(seconds=LATE_ATTACH_SECONDS)
         # 兼容升级前没有 file_message_id 占用标记的旧状态：同一 message_id 不能补两篇。
         if event.message_id and event.message_id in self._board.used_files(scope):
-            return None, None
+            return False
         for article in reversed(self._board.of(scope, core.ACTIVE)):
             if core.parse(article["time"]) < cutoff:
                 break
             if article["author"] != event.sender_id or article["file_name"]:
                 continue
-            before = dict(article)
             article["file_name"] = file
             article["file_message_id"] = event.message_id
             article["source"] = "file"
@@ -500,95 +468,80 @@ class ReviewBoard(Plugin):
                 if file_title:
                     article["title"] = file_title
                     article["title_from"] = "file"
-            return article, before
-        return None, None
+            return True
+        return False
 
     async def _claim(self, event: MessageEvent, now: datetime) -> bool:
-        """处理认领。群里没有待认领的稿件时返回 False，消息照常往下走且不写库。"""
+        """处理认领。群里没有待认领的稿件时（除引用已认领/已完成稿件外）返回 False 且不写库。"""
         quote = core.quoted_message(event.segments)
         scope = self._scope(event.adapter, event.group_id)
+        msg_ts = _event_ts(event, now)
         event_key = core.action_key("claim", event.adapter, event.group_id, event.message_id)
         claimed_id = ""
         reply = ""
         async with self._lock:
-            # 认领消息记到持久 handled 桶里，重载后重放不能再消耗另一篇待认领稿件。
-            if event_key and self._board.is_handled(event_key):
+            if event_key and self._board.is_handled(event_key, now_ts=msg_ts):
                 return True
             opens = self._board.open(scope)
             if not opens:
-                return False
-            handled_added, evicted = self._board.record_handled(event_key)
-            article = None
-            if quote:
-                # 给了引用就只认那一篇（触发消息 / 机器人公告 / 群文件）；未命中不能改认领其它稿。
-                article = next(
-                    (
-                        a
-                        for a in opens
-                        if quote in (a.get("message_id"), a.get("announce_message_id"), a.get("file_message_id"))
-                    ),
-                    None,
-                )
-                if article is None:
-                    existing = self._board.find_by_quote(quote, scope=scope)
-                    if existing is not None and existing.get("status") == core.DONE:
-                        reply = self.t("quotedDone", n=existing["n"], title=existing["title"])
-                    elif existing is not None and existing.get("status") in (core.CLAIMED, core.ASSIGNED):
-                        reviewer = (
-                            self._reviewer_map().get(str(existing.get("reviewer") or ""))
-                            or existing.get("reviewer_name")
-                            or existing.get("reviewer")
-                        )
-                        how = self.t(
-                            "howClaimed" if existing.get("via") == core.VIA_CLAIM else "howAssigned"
-                        )
-                        reply = self.t(
-                            "quotedTaken",
-                            n=existing["n"],
-                            title=existing["title"],
-                            reviewer=reviewer,
-                            how=how,
-                        )
-                    else:
-                        reply = self.t("quotedNotOpen")
+                # 即使没有待认领稿件，引用已认领 / 已完成的稿件时仍提示当前状态。
+                reply = self._quote_status(self._board.find_by_quote(quote, scope=scope)) if quote else ""
+                if not reply:
+                    return False
             else:
-                article = opens[-1]
-            if article is not None:
-                if article["author"] == event.sender_id:
-                    reply = self.t("selfClaim")
-                    if handled_added:
-                        try:
-                            await self._persist(handled=True)
-                        except Exception:
-                            self._board.revert_handled(event_key, evicted)
-                            raise
-                else:
-                    before = dict(article)
-                    name = self._name(
-                        event.adapter, event.group_id, event.sender_id, event.sender_name
+                snap = self._board.snapshot()
+                handled_added = self._board.mark_handled(event_key, msg_ts)
+                if quote:
+                    article = next(
+                        (
+                            a
+                            for a in opens
+                            if quote in (a.get("message_id"), a.get("announce_message_id"), a.get("file_message_id"))
+                        ),
+                        None,
                     )
+                    if article is None:
+                        reply = self._quote_status(self._board.find_by_quote(quote, scope=scope)) or self.t("quotedNotOpen")
+                else:
+                    article = opens[-1]
+                if article is not None and article["author"] == event.sender_id:
+                    reply = self.t("selfClaim")
+                    await self._commit(snap, handled=handled_added)
+                elif article is not None:
+                    name = self._name(event.adapter, event.group_id, event.sender_id, event.sender_name)
                     self._review(article, event.sender_id, name, core.CLAIMED, core.VIA_CLAIM, now)
-                    try:
-                        await self._persist(state=True, handled=handled_added)
-                    except Exception:
-                        article.clear()
-                        article.update(before)
-                        if handled_added:
-                            self._board.revert_handled(event_key, evicted)
-                        raise
+                    await self._commit(snap, state=True, handled=handled_added)
                     claimed_id = article["id"]
                     reply = self.t("claimed", n=article["n"], title=article["title"], reviewer=name)
                     self.logger.log(self.t("logClaimed", n=article["n"], reviewer=name))
-            elif handled_added:
-                try:
-                    await self._persist(handled=True)
-                except Exception:
-                    self._board.revert_handled(event_key, evicted)
-                    raise
+                else:
+                    await self._commit(snap, handled=handled_added)
         if claimed_id:
             self._cancel(claimed_id)
         await event.send(reply)
         return True
+
+    def _quote_status(self, existing: dict | None) -> str:
+        """给已存在的稿件生成认领状态提示；不是已完成/已认领/已指派时返回空串。"""
+        if existing is None:
+            return ""
+        if existing.get("status") == core.DONE:
+            return self.t("quotedDone", n=existing["n"], title=existing["title"])
+        if existing.get("status") in (core.CLAIMED, core.ASSIGNED):
+            reviewer = (
+                self._reviewer_map().get(str(existing.get("reviewer") or ""))
+                or existing.get("reviewer_name")
+                or existing.get("reviewer")
+            )
+            how = self.t("howClaimed" if existing.get("via") == core.VIA_CLAIM else "howAssigned")
+            return self.t(
+                "quotedTaken",
+                n=existing["n"],
+                title=existing["title"],
+                reviewer=reviewer,
+                how=how,
+            )
+        return ""
 
     @staticmethod
     def _review(article: dict, qq: str, name: str, status: str, via: str, now: datetime) -> None:
@@ -598,11 +551,9 @@ class ReviewBoard(Plugin):
 
     # ------------------------------------------------------------------ 超时指派
 
-    def _schedule(self, article_id: str, grace: float = 0.0, attempt: int = 0) -> None:
+    def _schedule(self, article_id: str, grace: float = 0.0) -> None:
         self._cancel(article_id)
-        task = asyncio.create_task(
-            self._deadline(article_id, grace, attempt), name=f"review-board:{article_id}"
-        )
+        task = asyncio.create_task(self._deadline(article_id, grace), name=f"review-board:{article_id}")
         self._tasks[article_id] = task
 
     def _cancel(self, article_id: str) -> None:
@@ -610,12 +561,23 @@ class ReviewBoard(Plugin):
         if task is not None:
             task.cancel()
 
-    async def _deadline(self, article_id: str, grace: float, attempt: int = 0) -> None:
+    async def _deadline(self, article_id: str, grace: float) -> None:
         try:
-            article = self._board.get(article_id)
-            left = core.remaining(article["deadline"], core.now(self._zone)).total_seconds() if article else 0
-            await asyncio.sleep(max(grace, left))
-            await self._assign(article_id, attempt=attempt)
+            attempt = 0
+            delay = grace
+            while True:
+                article = self._board.get(article_id)
+                left = (
+                    core.remaining(article["deadline"], core.now(self._zone)).total_seconds()
+                    if article
+                    else 0.0
+                )
+                await asyncio.sleep(max(delay, left))
+                retry = await self._assign(article_id, attempt=attempt)
+                if retry is None:
+                    return
+                attempt += 1
+                delay = retry
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - 指派失败不能让任务悄悄死掉
@@ -624,14 +586,13 @@ class ReviewBoard(Plugin):
             if self._tasks.get(article_id) is asyncio.current_task():
                 self._tasks.pop(article_id, None)
 
-    async def _assign(self, article_id: str, attempt: int = 0) -> None:
+    async def _assign(self, article_id: str, attempt: int = 0) -> float | None:
+        """执行一次超时指派；若协议端暂未重连则返回建议重试秒数，否则返回 None。"""
         async with self._lock:
             article = self._board.get(article_id)
             if article is None or article["status"] != core.OPEN or not self._enabled(article["group"]):
-                return
-            adapter = article["adapter"]
-            group = article["group"]
-            author = article["author"]
+                return None
+            adapter, group, author = article["adapter"], article["group"], article["author"]
             scope = article.get("scope") or self._scope(adapter, group)
             snapshot = dict(article)
         platform = self.context.get_platform(adapter)
@@ -640,71 +601,44 @@ class ReviewBoard(Plugin):
             and getattr(platform, "status", "connected") != "connected"
             and attempt < MAX_DISCONNECTED_RETRIES
         ):
-            self.logger.debug(
-                self.t("logAssignDeferred", n=snapshot["n"], attempt=attempt + 1)
-            )
-            self._schedule(article_id, DISCONNECTED_RETRY_SECONDS, attempt + 1)
-            return
+            self.logger.debug(self.t("logAssignDeferred", n=snapshot["n"], attempt=attempt + 1))
+            return DISCONNECTED_RETRY_SECONDS
 
-        qq = ""
-        name = ""
-        text = ""
+        qq = name = text = ""
         minutes = self._minutes("claim_minutes")
         max_rounds = max(3, len(self._reviewers()) + 1)
         for round_index in range(max_rounds):
             async with self._lock:
                 article = self._board.get(article_id)
                 if article is None or article["status"] != core.OPEN or not self._enabled(article["group"]):
-                    return
-                order = self._reviewers()
-                candidate_qq, _ = self._board.peek_forced(scope, [item[0] for item in order], author)
+                    return None
+                candidate_qq, _ = self._board.peek_forced(
+                    scope, [item[0] for item in self._reviewers()], author
+                )
                 if not candidate_qq:
-                    text = self.t(
-                        "nobodyToAssign",
-                        n=article["n"],
-                        title=article["title"],
-                        minutes=minutes,
-                        claim=self._claim_word(),
-                    )
-                    self.logger.warning(self.t("logNobody", n=article["n"]))
+                    text = self._nobody_text(article, minutes)
                     snapshot = dict(article)
                     break
             candidate_name = await self._display(adapter, group, candidate_qq)
             async with self._lock:
                 article = self._board.get(article_id)
                 if article is None or article["status"] != core.OPEN or not self._enabled(article["group"]):
-                    return
-                order = self._reviewers()
-                actual_qq, next_cursor = self._board.peek_forced(scope, [item[0] for item in order], author)
+                    return None
+                actual_qq, next_cursor = self._board.peek_forced(
+                    scope, [item[0] for item in self._reviewers()], author
+                )
                 if not actual_qq:
-                    text = self.t(
-                        "nobodyToAssign",
-                        n=article["n"],
-                        title=article["title"],
-                        minutes=minutes,
-                        claim=self._claim_word(),
-                    )
-                    self.logger.warning(self.t("logNobody", n=article["n"]))
+                    text = self._nobody_text(article, minutes)
                     snapshot = dict(article)
                     break
                 if actual_qq != candidate_qq and round_index < max_rounds - 1:
                     continue
                 qq = actual_qq
                 name = candidate_name if actual_qq == candidate_qq else self._name(adapter, group, actual_qq)
-                before = dict(article)
-                prev_cursor = self._board.cursor.get(scope)
+                snap = self._board.snapshot()
                 self._board.cursor[scope] = next_cursor
                 self._review(article, qq, name, core.ASSIGNED, core.VIA_ASSIGN, core.now(self._zone))
-                try:
-                    await self._persist(state=True)
-                except Exception:
-                    article.clear()
-                    article.update(before)
-                    if prev_cursor is None:
-                        self._board.cursor.pop(scope, None)
-                    else:
-                        self._board.cursor[scope] = prev_cursor
-                    raise
+                await self._commit(snap, state=True)
                 snapshot = dict(article)
                 text = self.t(
                     "forced",
@@ -717,6 +651,17 @@ class ReviewBoard(Plugin):
                 break
         if text:
             await self._say(snapshot, text, qq, name)
+        return None
+
+    def _nobody_text(self, article: dict, minutes: int) -> str:
+        self.logger.warning(self.t("logNobody", n=article["n"]))
+        return self.t(
+            "nobodyToAssign",
+            n=article["n"],
+            title=article["title"],
+            minutes=minutes,
+            claim=self._claim_word(),
+        )
 
     async def _say(self, article: dict, text: str, qq: str = "", name: str = "") -> None:
         """往群里发通知；给了 qq 时先真 @ 这个人（插件的普通回复只是纯文本）。"""
@@ -840,12 +785,16 @@ class ReviewBoard(Plugin):
             article, reply = self._locate(
                 event, n, by="reviewer", statuses=(core.CLAIMED, core.ASSIGNED), hint="needNumberDone"
             )
-            if article is None:
-                await event.send(reply)
-                return
-            article_id = article["id"]
-            article_n = article["n"]
-            fast_allowed = self._may_sync(event, article, event.is_owner, author=True, reviewer=True)
+            article_id = article["id"] if article is not None else ""
+            article_n = article["n"] if article is not None else n
+            fast_allowed = (
+                self._may_sync(event, article, event.is_owner, author=True, reviewer=True)
+                if article is not None
+                else False
+            )
+        if not article_id:
+            await event.send(reply)
+            return
         is_admin = event.is_owner if fast_allowed else await self._is_admin(event)
         done_id = ""
         async with self._lock:
@@ -855,15 +804,10 @@ class ReviewBoard(Plugin):
             elif not self._may_sync(event, article, is_admin, author=True, reviewer=True):
                 reply = self.t("notAllowedDone")
             else:
-                before = dict(article)
+                snap = self._board.snapshot()
                 n = article["n"]
                 article.update(status=core.DONE, done_at=core.stamp(core.now(self._zone)))
-                try:
-                    await self._persist(state=True)
-                except Exception:
-                    article.clear()
-                    article.update(before)
-                    raise
+                await self._commit(snap, state=True)
                 done_id = article["id"]
                 reply = self.t("done", n=n, title=article["title"], reviewer=article["reviewer_name"])
                 self.logger.log(self.t("logDone", n=n, name=event.get_sender_name()))
@@ -891,15 +835,17 @@ class ReviewBoard(Plugin):
                 event, n, by="reviewer", statuses=core.ACTIVE, hint="needNumberReassign"
             )
             if article is None:
-                await event.send(reply)
-                return
-            if article["author"] == qq:
-                await event.send(self.t("reassignAuthor"))
-                return
-            article_id = article["id"]
-            article_n = article["n"]
-            already = article.get("reviewer") == qq
-            fast_allowed = self._may_sync(event, article, event.is_owner, reviewer=True, target=qq)
+                article_id, article_n, already, fast_allowed = "", n, False, False
+            elif article["author"] == qq:
+                article_id, article_n, already, fast_allowed = "", article["n"], False, False
+                reply = self.t("reassignAuthor")
+            else:
+                article_id, article_n = article["id"], article["n"]
+                already = article.get("reviewer") == qq
+                fast_allowed = self._may_sync(event, article, event.is_owner, reviewer=True, target=qq)
+        if not article_id:
+            await event.send(reply)
+            return
         is_admin = event.is_owner if fast_allowed else await self._is_admin(event)
         if not fast_allowed and not is_admin:
             await event.send(self.t("notAllowedReassign"))
@@ -923,8 +869,7 @@ class ReviewBoard(Plugin):
                 reviewer_map = self._reviewer_map()
                 old_reviewer = str(article.get("reviewer") or "")
                 old_name = reviewer_map.get(old_reviewer) or article.get("reviewer_name") or old_reviewer
-                before = dict(article)
-                now = core.now(self._zone)
+                snap = self._board.snapshot()
                 resolved_name = name or self._name(event.adapter, event.group_id, qq, reviewers=reviewer_map)
                 mine = event.sender_id == qq  # 从别人手里自己接手算认领，管理员指定算指派
                 self._review(
@@ -933,14 +878,9 @@ class ReviewBoard(Plugin):
                     resolved_name,
                     core.CLAIMED if mine else core.ASSIGNED,
                     core.VIA_CLAIM if mine else core.VIA_ASSIGN,
-                    now,
+                    core.now(self._zone),
                 )
-                try:
-                    await self._persist(state=True)
-                except Exception:
-                    article.clear()
-                    article.update(before)
-                    raise
+                await self._commit(snap, state=True)
                 reassigned_id = article["id"]
                 if old_reviewer:
                     reply = self.t(
@@ -975,14 +915,16 @@ class ReviewBoard(Plugin):
                 article, reply = self._locate(
                     event, 0, by="author", statuses=core.ACTIVE, hint="needNumberWithdraw"
                 )
-            if article is None:
-                await event.send(reply or self.t("nothingToWithdraw"))
-                return
-            article_id = article["id"]
-            article_n = article["n"]
-            fast_allowed = self._may_sync(
-                event, article, event.is_owner, author=article["status"] != core.DONE
+            article_id = article["id"] if article is not None else ""
+            article_n = article["n"] if article is not None else n
+            fast_allowed = (
+                self._may_sync(event, article, event.is_owner, author=article["status"] != core.DONE)
+                if article is not None
+                else False
             )
+        if not article_id:
+            await event.send(reply or self.t("nothingToWithdraw"))
+            return
         is_admin = event.is_owner if fast_allowed else await self._is_admin(event)
         withdrawn_id = ""
         async with self._lock:
@@ -992,12 +934,9 @@ class ReviewBoard(Plugin):
             elif not self._may_sync(event, article, is_admin, author=article["status"] != core.DONE):
                 reply = self.t("notAllowedWithdraw")
             else:
+                snap = self._board.snapshot()
                 self._board.remove(article_id)
-                try:
-                    await self._persist(state=True)
-                except Exception:
-                    self._board.add(article)
-                    raise
+                await self._commit(snap, state=True)
                 withdrawn_id = article_id
                 reply = self.t("withdrawn", n=article["n"], title=article["title"])
                 self.logger.log(self.t("logWithdrawn", n=article["n"], by=event.get_sender_name()))
