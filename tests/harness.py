@@ -69,6 +69,7 @@ class FakePlatform:
         self.status = "connected"
         self.calls: list[tuple[str, dict]] = []
         self.members: dict[tuple[int, int], dict] = {}
+        self.messages: dict[int, dict] = {}
         self.fail_send = False
         self._next_mid = itertools.count(4242)
 
@@ -76,6 +77,8 @@ class FakePlatform:
         self.calls.append((action, params))
         if action == "get_group_member_info":
             return dict(self.members.get((params["group_id"], params["user_id"]), {}))
+        if action == "get_msg":
+            return dict(self.messages.get(int(params["message_id"]), {}))
         if self.fail_send:
             raise RuntimeError("send failed")
         return {"message_id": next(self._next_mid)}
@@ -88,6 +91,7 @@ class FakeHost:
         self.kv: dict[str, object] = {}
         self.replies: list[str] = []  # event.send / send_message 发出的文本
         self.platform_ = FakePlatform()
+        self.llm_handler = None  # 可选异步回调 (prompt, messages, system, route) -> str
 
     async def kv_get(self, plugin, key, default=None):
         return copy.deepcopy(self.kv.get(f"{plugin}:{key}", default))
@@ -106,6 +110,11 @@ class FakeHost:
 
     async def enqueue(self, session, text):
         self.replies.append(text)
+
+    async def llm_generate(self, prompt=None, messages=None, system="", route="light"):
+        if self.llm_handler is not None:
+            return await self.llm_handler(prompt, messages, system, route)
+        raise RuntimeError("no llm configured in test")
 
     def plugin_list(self):
         return []

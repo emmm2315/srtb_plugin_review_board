@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -34,10 +35,29 @@ TRAIL = " \t\r\n:：，,。.、-—－~～"
 WRAP_PAIRS = {"(": ")", "[": "]", "（": "）", "【": "】"}
 # 认领词前后的空白和结尾语气标点不算内容。
 CLAIM_TRAIL = "!！?？。.~～,，、…"
+CLAIM_NUM_RE = re.compile(r"^#?(\d{1,6})$")
+QUOTE_NUM_RE = re.compile(r"#(\d{1,6})\b")
+QUOTE_TITLE_RE = re.compile(r"《([^》]{1,60})》")
 DOC_SUFFIX = re.compile(
     r"\.(docx?|md|txt|pdf|pptx?|wps|wp|xlsx?|et|dps|ofd|odt|rtf|pages|html?|csv|epub|tex|zip|rar|7z)$",
     re.I,
 )
+DEFAULT_DOC_EXTENSIONS = ("doc", "docx", "pdf", "md", "txt", "wps", "rtf", "odt", "pages")
+URL_RE = re.compile(r"https?://\S+|mp\.weixin\.qq\.com\S*", re.I)
+FORWARD_SEGMENT_TYPES = frozenset({"forward", "node", "json", "xml", "share"})
+NORM_VERSION_SUFFIX = re.compile(
+    r"(?:[\s_\-—－·.]+)?(?:"
+    r"v\d+(?:\.\d+)*|"
+    r"ver\d+(?:\.\d+)*|"
+    r"rev\d+|"
+    r"final\d*|"
+    r"修改稿\d*|二稿|三稿|四稿|终稿|定稿|修订版\d*|返修稿\d*|初稿|改稿\d*|修改版\d*|审校版\d*|校对版\d*|"
+    r"\(\d+\)|（\d+）|\[\d+\]|【\d+】|"
+    r"20\d{2}[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:0[1-9]|[12]\d|3[01])"
+    r")$",
+    re.I,
+)
+NORM_STRIP_RE = re.compile(r"[\s_\-—－·.,，。:：;；!！?？()（）\[\]【】《》<>\"'“”‘’/\\]+")
 MONTH = re.compile(r"^(\d{4})-(0?[1-9]|1[0-2])$")
 ALL_WORDS = {"all", "全部", "所有", "总览"}
 THIS_WORDS = {"this", "this month", "本月"}
@@ -179,14 +199,163 @@ def file_title(name: str) -> str:
     return DOC_SUFFIX.sub("", base)[:TITLE_MAX]
 
 
+def file_extension(name: str) -> str:
+    """文件名的扩展名（小写、不含点）；没有扩展名时返回空串。"""
+    base = str(name or "").strip().replace("\\", "/").rpartition("/")[2]
+    if "." not in base:
+        return ""
+    stem, _, ext = base.rpartition(".")
+    return ext.strip().lower() if stem else ""
+
+
+def is_doc_file(name: str, extensions=None) -> bool:
+    """判断文件名是否属于自动比对识别的文档类型。"""
+    ext = file_extension(name)
+    if not ext:
+        return False
+    allowed = {
+        str(item).strip().lstrip(".").lower()
+        for item in (DEFAULT_DOC_EXTENSIONS if extensions is None else extensions)
+        if str(item).strip().lstrip(".")
+    }
+    if not allowed:
+        return bool(DOC_SUFFIX.search(str(name or "").strip()))
+    return ext in allowed
+
+
+def has_forward_segment(segments) -> bool:
+    """消息里是否包含合并转发 / 卡片分享等转发类消息段。"""
+    return any(
+        isinstance(part, dict) and str(part.get("type") or "").lower() in FORWARD_SEGMENT_TYPES
+        for part in (segments or [])
+    )
+
+
+def forward_reason(text: str, file_name: str, segments, keywords) -> str:
+    """判断是否属于转发或非审核内容。命中时返回原因标识或关键词，否则返回空串。"""
+    if has_forward_segment(segments):
+        return "forward_segment"
+    body = str(text or "")
+    if URL_RE.search(body):
+        return "url"
+    fname = str(file_name or "")
+    for raw in keywords or ():
+        word = str(raw).strip()
+        if word and (word in body or word in fname):
+            return word
+    return ""
+
+
+def normalize_title(text: str) -> str:
+    """把标题或文件名归一为可比对的核心串（去掉扩展名、版本号、修改稿后缀和标点空白）。"""
+    raw = str(text or "").strip().replace("\\", "/").rpartition("/")[2]
+    raw = DOC_SUFFIX.sub("", raw).strip().lower()
+    while raw:
+        updated = NORM_VERSION_SUFFIX.sub("", raw).strip(" \t_-—－·.()（）[]【】")
+        if updated == raw:
+            break
+        raw = updated
+    return NORM_STRIP_RE.sub("", raw)
+
+
+def title_similarity(left: str, right: str) -> float:
+    a, b = normalize_title(left), normalize_title(right)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def match_existing_article(
+    articles: list[dict], file_name: str, *, author: str = ""
+) -> tuple[dict | None, str]:
+    """把新文件与已有稿件比对，命中同名文件、同归一标题或高相似标题时返回 ``(稿件, 原因)``。"""
+    incoming_file = str(file_name or "").strip().lower()
+    incoming_norm = normalize_title(file_name)
+    best: tuple[float, dict | None, str] = (0.0, None, "")
+    for article in reversed(articles):
+        existing_file = str(article.get("file_name") or "").strip().lower()
+        revisions = [str(item).strip().lower() for item in (article.get("revisions") or []) if item]
+        if incoming_file and (incoming_file == existing_file or incoming_file in revisions):
+            return article, "same_file"
+        if not incoming_norm:
+            continue
+        candidates = [
+            normalize_title(str(article.get("title") or "")),
+            normalize_title(str(article.get("file_name") or "")),
+        ]
+        if any(cand and cand == incoming_norm for cand in candidates):
+            return article, "same_title"
+        threshold = 0.72 if (author and article.get("author") == author) else 0.78
+        if len(incoming_norm) >= 4:
+            for cand in candidates:
+                if len(cand) < 4:
+                    continue
+                ratio = difflib.SequenceMatcher(None, incoming_norm, cand).ratio()
+                if ratio >= threshold and ratio > best[0]:
+                    best = (ratio, article, "similar_title")
+    return best[1], best[2]
+
+
 def claim_key(text: str) -> str:
     return re.sub(r"\s+", "", str(text or "")).strip(CLAIM_TRAIL)
 
 
+def parse_claim(text: str, words) -> tuple[bool, int]:
+    """解析认领消息，返回 ``(是否认领, 指定的稿件编号或 0)``。
+
+    支持纯认领词（``认领``、``我认领！``）以及带编号的形式（``认领 #1``、``认领 1``、``#1 认领``），
+    依然避免把“谁来认领一下”“认领这篇”等闲聊当成认领。
+    """
+    valid = {claim_key(word) for word in words if claim_key(word)}
+    if not valid:
+        return False, 0
+    raw = str(text or "").strip().strip(CLAIM_TRAIL).strip()
+    if not raw:
+        return False, 0
+    whole = claim_key(raw)
+    if whole in valid:
+        return True, 0
+    # 尝试拆出尾部或头部的 #编号（支持「认领 1」「认领#1」「#1 认领」）
+    m_tail = re.match(r"^(.+?)\s*#?(\d{1,6})$", raw)
+    if m_tail:
+        head, num = claim_key(m_tail[1]), int(m_tail[2])
+        if num > 0 and head in valid:
+            return True, num
+    m_head = re.match(r"^#?(\d{1,6})\s+(.+)$", raw)
+    if m_head:
+        num, tail = int(m_head[1]), claim_key(m_head[2])
+        if num > 0 and tail in valid:
+            return True, num
+    return False, 0
+
+
 def match_claim(text: str, words) -> bool:
-    """整条消息就是一个认领词才算认领，避免把“谁来认领一下”这类聊天当成认领。"""
-    body = claim_key(text)
-    return bool(body) and body in {claim_key(word) for word in words}
+    """整条消息就是一个认领词（或认领词 + 稿件编号）才算认领。"""
+    return parse_claim(text, words)[0]
+
+
+def extract_quote_hints(msg: dict | None) -> tuple[int, str, list[str]]:
+    """从 OneBot ``get_msg`` 返回值里提取 ``(稿件编号, 文件名, 《标题》列表)``。"""
+    if not isinstance(msg, dict):
+        return 0, "", []
+    message = msg.get("message")
+    file_found = ""
+    text_parts: list[str] = []
+    if isinstance(message, list):
+        file_found = attachment(message)
+        for part in message:
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("data"), dict):
+                text_parts.append(str(part["data"].get("text") or ""))
+    elif isinstance(message, str):
+        text_parts.append(message)
+    raw_message = str(msg.get("raw_message") or "")
+    combined = " ".join(text_parts).strip() or raw_message
+    num_match = QUOTE_NUM_RE.search(combined)
+    number = int(num_match[1]) if num_match else 0
+    titles = [m.strip() for m in QUOTE_TITLE_RE.findall(combined) if m.strip()]
+    return number, file_found, titles
 
 
 def revision_word(text: str, words, trigger: str = "") -> str:
@@ -298,6 +467,27 @@ def _quote_ids(article: dict) -> tuple[str, ...]:
     )
 
 
+def _clean_roster(raw) -> dict[str, list[dict[str, str]]]:
+    result: dict[str, list[dict[str, str]]] = {}
+    if not isinstance(raw, dict):
+        return result
+    for scope, entries in raw.items():
+        if not isinstance(entries, list):
+            continue
+        cleaned: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            qq = str(item.get("qq") or "").strip()
+            if not qq or qq in seen:
+                continue
+            seen.add(qq)
+            cleaned.append({"qq": qq, "name": str(item.get("name") or "").strip()})
+        result[str(scope)] = cleaned
+    return result
+
+
 class Board:
     """全部稿件的内存状态；``dump_state()`` 与 ``dump_handled()`` 可分开存入 KV。"""
 
@@ -305,6 +495,8 @@ class Board:
         state = state if isinstance(state, dict) else {}
         self.seq: dict[str, int] = {str(k): int(v) for k, v in (state.get("seq") or {}).items()}
         self.cursor: dict[str, int] = {str(k): int(v) for k, v in (state.get("cursor") or {}).items()}
+        self.authors: dict[str, list[dict[str, str]]] = _clean_roster(state.get("authors"))
+        self.reviewers: dict[str, list[dict[str, str]]] = _clean_roster(state.get("reviewers"))
         self.articles: dict[str, dict] = {}
         for key, value in (state.get("articles") or {}).items():
             if not isinstance(value, dict):
@@ -360,12 +552,17 @@ class Board:
         return [key for bucket in self._handled.values() for key in bucket]
 
     def dump_state(self) -> dict:
-        return {
+        data = {
             "v": STATE_VERSION,
             "articles": self.articles,
             "seq": self.seq,
             "cursor": self.cursor,
         }
+        if self.authors:
+            data["authors"] = self.authors
+        if self.reviewers:
+            data["reviewers"] = self.reviewers
+        return data
 
     def dump_handled(self) -> dict:
         return {
@@ -381,16 +578,79 @@ class Board:
         return (
             dict(self.seq),
             dict(self.cursor),
+            {k: [dict(item) for item in v] for k, v in self.authors.items()},
+            {k: [dict(item) for item in v] for k, v in self.reviewers.items()},
             {k: dict(v) for k, v in self.articles.items()},
             {action: OrderedDict(bucket) for action, bucket in self._handled.items()},
         )
 
     def restore(self, snap: tuple) -> None:
-        seq, cursor, articles, handled = snap
+        seq, cursor, authors, reviewers, articles, handled = snap
         self.seq = seq
         self.cursor = cursor
+        self.authors = authors
+        self.reviewers = reviewers
         self.articles = articles
         self._handled = handled
+
+    @staticmethod
+    def _upsert_roster(
+        store: dict[str, list[dict[str, str]]],
+        scope: str,
+        qq: str,
+        name: str,
+        base: list[tuple[str, str]] | None = None,
+    ) -> bool:
+        if scope not in store:
+            store[scope] = [{"qq": q, "name": n} for q, n in (base or [])]
+        entries = store[scope]
+        for item in entries:
+            if item["qq"] == qq:
+                if name and item["name"] != name:
+                    item["name"] = name
+                    return True
+                return False
+        entries.append({"qq": qq, "name": name})
+        return True
+
+    @staticmethod
+    def _remove_roster(
+        store: dict[str, list[dict[str, str]]],
+        scope: str,
+        qq: str,
+        base: list[tuple[str, str]] | None = None,
+    ) -> bool:
+        if scope not in store:
+            store[scope] = [{"qq": q, "name": n} for q, n in (base or [])]
+        before = len(store[scope])
+        store[scope] = [item for item in store[scope] if item["qq"] != qq]
+        return len(store[scope]) != before
+
+    def add_author(
+        self, scope: str, qq: str, name: str = "", *, base: list[tuple[str, str]] | None = None
+    ) -> bool:
+        return self._upsert_roster(self.authors, scope, qq, name, base)
+
+    def remove_author(
+        self, scope: str, qq: str, *, base: list[tuple[str, str]] | None = None
+    ) -> bool:
+        return self._remove_roster(self.authors, scope, qq, base)
+
+    def clear_authors(self, scope: str) -> None:
+        self.authors[scope] = []
+
+    def add_reviewer(
+        self, scope: str, qq: str, name: str = "", *, base: list[tuple[str, str]] | None = None
+    ) -> bool:
+        return self._upsert_roster(self.reviewers, scope, qq, name, base)
+
+    def remove_reviewer(
+        self, scope: str, qq: str, *, base: list[tuple[str, str]] | None = None
+    ) -> bool:
+        return self._remove_roster(self.reviewers, scope, qq, base)
+
+    def clear_reviewers(self, scope: str) -> None:
+        self.reviewers[scope] = []
 
     @staticmethod
     def key(scope: str, n: int) -> str:

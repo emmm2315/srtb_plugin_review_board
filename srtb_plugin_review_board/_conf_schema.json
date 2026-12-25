@@ -1,4 +1,80 @@
 {
+  "admins": {
+    "type": "list",
+    "description": { "zh-CN": "机器人管理员 QQ 号", "en": "Bot admin QQ numbers" },
+    "hint": {
+      "zh-CN": "除机器人主人、群主和群管理员外，这些 QQ 号也可以管理作者/审核员名单、登记或修改稿件。",
+      "en": "In addition to the bot owner and group admins, these QQ numbers can manage author/reviewer rosters and register or edit articles."
+    },
+    "default": []
+  },
+  "authors": {
+    "type": "template_list",
+    "description": { "zh-CN": "默认文章作者名单", "en": "Default authors" },
+    "hint": {
+      "zh-CN": "配置后（或在群内用「/审核 作者 添加」指定后），自动检测新文件时只对名单中的作者生效；留空则群内任何人发文档都可自动检测。可在群里随时增删。",
+      "en": "When set (here or via \"/review authors add\"), auto file detection only applies to these authors. Leave empty to detect documents from anyone in the group."
+    },
+    "templates": {
+      "author": {
+        "name": "作者 / Author",
+        "display_item": "name",
+        "items": {
+          "qq": {
+            "type": "string",
+            "description": { "zh-CN": "QQ 号", "en": "QQ number" },
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "description": { "zh-CN": "称呼", "en": "Display name" },
+            "hint": {
+              "zh-CN": "统计和公告里显示的名字；留空用群名片。",
+              "en": "Name shown in stats and announcements; leave empty to use the group card."
+            },
+            "default": ""
+          }
+        }
+      }
+    },
+    "default": []
+  },
+  "auto_file_dispatch": {
+    "type": "bool",
+    "description": { "zh-CN": "新文件自动比对并派发", "en": "Auto compare and dispatch new files" },
+    "hint": {
+      "zh-CN": "开启后，群里收到新文档文件时自动比对已有稿件（过滤修改稿和重复文件），确认为新稿则自动登记并开放认领，超时按审核顺序指派。",
+      "en": "When enabled, new document files in the group are automatically compared against existing articles (skipping revisions and duplicates), then registered for claiming and timed assignment."
+    },
+    "default": true
+  },
+  "auto_file_extensions": {
+    "type": "list",
+    "description": { "zh-CN": "自动识别的文档扩展名", "en": "Auto-detected document extensions" },
+    "hint": {
+      "zh-CN": "不带点，大小写不敏感。图片、压缩包、音视频等默认忽略。",
+      "en": "File extensions without the dot (case-insensitive). Images, archives, and media are ignored by default."
+    },
+    "default": ["doc", "docx", "pdf", "md", "txt", "wps", "rtf", "odt", "pages"]
+  },
+  "forward_keywords": {
+    "type": "list",
+    "description": { "zh-CN": "转发 / 非审核关键词", "en": "Forward / non-review keywords" },
+    "hint": {
+      "zh-CN": "消息附言或文件名包含这些词，或消息是 QQ 合并转发 / 含网页链接时，视为转发或参考资料，不自动登记为待审核稿件。",
+      "en": "Messages or filenames containing these words, or QQ forward/link messages, are treated as forwarded/reference material and skipped."
+    },
+    "default": ["转发", "转自", "转载", "来源：", "来源:", "原文链接", "公众号", "分享自", "转侵删", "非原创"]
+  },
+  "llm_filter": {
+    "type": "bool",
+    "description": { "zh-CN": "轻模型辅助区分转发内容", "en": "LLM-assisted forward filtering" },
+    "hint": {
+      "zh-CN": "自动检测新文件时，调用 Bot 轻模型辅助判断是否为待审核原创稿件还是转发/通知/资料；模型不可用或超时时自动降级为纯规则判定。",
+      "en": "Use the bot's light model during auto file detection to distinguish original review articles from forwarded/reference/notice material. Falls back to rules if unavailable."
+    },
+    "default": true
+  },
   "groups": {
     "type": "list",
     "description": { "zh-CN": "启用的群号", "en": "Enabled groups" },

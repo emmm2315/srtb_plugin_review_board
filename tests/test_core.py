@@ -116,7 +116,98 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(core.mentioned_qs(segments), ["10002", "99999"])
         self.assertEqual(core.mentioned_qq(segments), "10002")
         self.assertEqual(core.mentioned_qq(segments, exclude=("10002",)), "99999")
-        self.assertEqual(core.mentioned_qq(segments, exclude=("10002", "99999")), "")
+        self.assertEqual(core.mentioned_qq(segments, exclude=("10002", "10002", "99999")), "")
+
+
+class AutoCompareAndFilterTests(unittest.TestCase):
+    def test_doc_extension_filter(self):
+        self.assertEqual(core.file_extension("科普第1期.DOCX"), "docx")
+        self.assertEqual(core.file_extension(".docx"), "")
+        self.assertEqual(core.file_extension("noext"), "")
+        self.assertTrue(core.is_doc_file("科普第1期.docx"))
+        self.assertTrue(core.is_doc_file("草稿.PDF"))
+        self.assertFalse(core.is_doc_file("截图.png"))
+        self.assertFalse(core.is_doc_file("素材包.zip"))
+        self.assertTrue(core.is_doc_file("讲义.tex", ["tex", "md"]))
+        self.assertFalse(core.is_doc_file("科普.docx", ["tex", "md"]))
+
+    def test_forward_reason_detects_segments_urls_and_keywords(self):
+        kws = ["转发", "转自", "公众号"]
+        self.assertEqual(
+            core.forward_reason("正常文本", "文章.docx", [{"type": "forward", "data": {"id": "1"}}], kws),
+            "forward_segment",
+        )
+        self.assertEqual(
+            core.forward_reason("看看这篇 https://mp.weixin.qq.com/s/abc", "文章.docx", [], kws),
+            "url",
+        )
+        self.assertEqual(core.forward_reason("转自某公众号的好文", "文章.docx", [], kws), "转自")
+        self.assertEqual(core.forward_reason("", "公众号合集.docx", [], kws), "公众号")
+        self.assertEqual(core.forward_reason("这是我新写的初稿", "量子科普.docx", [], kws), "")
+
+    def test_normalize_and_match_existing_article(self):
+        self.assertEqual(core.normalize_title("科普第1期-修改稿v2.docx"), "科普第1期")
+        self.assertEqual(core.normalize_title("科普第1期 (1).pdf"), "科普第1期")
+        self.assertEqual(core.normalize_title("科普第1期_20261225_终稿.docx"), "科普第1期")
+
+        articles = [
+            {"n": 1, "title": "科普第1期", "file_name": "科普第1期.docx", "author": "10001"},
+            {"n": 2, "title": "深度学习入门指南", "file_name": "深度学习入门指南.docx", "author": "10002"},
+        ]
+        matched, reason = core.match_existing_article(articles, "科普第1期.docx", author="10001")
+        self.assertEqual((matched["n"], reason), (1, "same_file"))
+
+        matched, reason = core.match_existing_article(articles, "科普第1期-修改稿v2.docx", author="10001")
+        self.assertEqual((matched["n"], reason), (1, "same_title"))
+
+        matched, reason = core.match_existing_article(articles, "深度学习入门指南精修.docx", author="10002")
+        self.assertEqual((matched["n"], reason), (2, "similar_title"))
+
+        matched, reason = core.match_existing_article(articles, "完全不同的新专题.docx", author="10001")
+        self.assertIsNone(matched)
+        self.assertEqual(reason, "")
+
+    def test_board_roster_roundtrip_and_snapshot(self):
+        board = core.Board()
+        self.assertTrue(board.add_author("main:10001", "10001", "甲"))
+        self.assertFalse(board.add_author("main:10001", "10001", "甲"))
+        self.assertTrue(board.add_reviewer("main:10001", "10002", "乙"))
+
+        snap = board.snapshot()
+        self.assertTrue(board.remove_author("main:10001", "10001"))
+        self.assertEqual(board.authors["main:10001"], [])
+        board.restore(snap)
+        self.assertEqual(board.authors["main:10001"], [{"qq": "10001", "name": "甲"}])
+
+        reloaded = core.Board(board.dump_state())
+        self.assertEqual(reloaded.authors["main:10001"], [{"qq": "10001", "name": "甲"}])
+        self.assertEqual(reloaded.reviewers["main:10001"], [{"qq": "10002", "name": "乙"}])
+
+    def test_parse_claim_supports_article_number_and_quote_hints(self):
+        words = ["认领", "我认领"]
+        self.assertEqual(core.parse_claim("认领", words), (True, 0))
+        self.assertEqual(core.parse_claim("认领 #1", words), (True, 1))
+        self.assertEqual(core.parse_claim("认领 12！", words), (True, 12))
+        self.assertEqual(core.parse_claim("#3 我认领", words), (True, 3))
+        self.assertEqual(core.parse_claim("星海中的蓝玫瑰认领了", words), (False, 0))
+        self.assertEqual(core.parse_claim("谁来认领一下", words), (False, 0))
+
+        num, fname, titles = core.extract_quote_hints(
+            {
+                "message": [
+                    {
+                        "type": "text",
+                        "data": {"text": "⚠️ #1《风是如何产生的》已超过 30 分钟无人认领，请回复「认领」认领。"},
+                    }
+                ]
+            }
+        )
+        self.assertEqual((num, fname, titles), (1, "", ["风是如何产生的"]))
+
+        num2, fname2, titles2 = core.extract_quote_hints(
+            {"message": [{"type": "file", "data": {"file": "风是如何产生的.docx"}}]}
+        )
+        self.assertEqual((num2, fname2, titles2), (0, "风是如何产生的.docx", []))
 
     def test_quoted_message_skips_empty_and_malformed_segments(self):
         segments = [

@@ -124,6 +124,7 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
     # 登记 -----------------------------------------------------------------------
 
     async def test_file_then_trigger_then_claim(self):
+        await self.restart(auto_file_dispatch=False)
         await self.hear("", AUTHOR, name="甲", mid="f1", segments=[harness.file_segment("科普第1期.docx")])
         self.assertEqual(self.replies(), [])
         self.assertEqual(self.sent_groups(), [])
@@ -171,6 +172,7 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((article["status"], article["reviewer"]), (core.ASSIGNED, B))
 
     async def test_typed_title_wins_over_file_name(self):
+        await self.restart(auto_file_dispatch=False)
         await self.hear("", AUTHOR, name="甲", mid="f1", segments=[harness.file_segment("最终版.docx")])
         await self.submit(text="@审核：《量子力学》")
         (article,) = self.articles()
@@ -191,6 +193,7 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.kv["srtb_plugin_review_board:state"]["articles"][article["id"]]["title"], "科普第2期")
 
     async def test_other_authors_file_is_not_used(self):
+        await self.restart(auto_file_dispatch=False)
         await self.hear("", B, name="乙", mid="f1", segments=[harness.file_segment("乙的稿.docx")])
         await self.submit()
         self.assertEqual(self.articles()[0]["title"], "未命名稿件")
@@ -596,6 +599,7 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new["file_message_id"], event.message_id)
 
     async def test_quote_must_match_an_open_article_and_supports_file(self):
+        await self.restart(auto_file_dispatch=False)
         await self.hear("", AUTHOR, name="甲", mid="f1", segments=[harness.file_segment("第一篇.docx")])
         await self.submit(text="@审核 第一篇", mid="t1")
         await self.submit(text="@审核 第二篇", mid="t2")
@@ -849,6 +853,198 @@ class PluginCase(unittest.IsolatedAsyncioTestCase):
         _, replies = await self.command("/review todo", B)
         self.assertIn("Unfinished articles (1)", replies[0])
 
+    async def test_admin_can_manage_authors_and_reviewers_roster(self):
+        await self.restart(admins=[D])
+        # 普通成员不能修改名单
+        _, replies = await self.command("/审核 作者 添加 10001 甲", B, name="乙")
+        self.assertIn("只有机器人主人、机器人管理员或群管理员", replies[0])
+
+        # 配置的 bot 管理员可以添加作者和审核员
+        _, replies = await self.command("/审核 作者 添加 10001 甲", D, name="丁")
+        self.assertIn("已添加到文章作者名单：甲", replies[0])
+        _, replies = await self.command("/审核 审核员 添加 10002 乙", D, name="丁")
+        self.assertIn("已添加到审核员名单：乙", replies[0])
+        _, replies = await self.command("/审核 审核员 添加 10003 丙", D, name="丁")
+        self.assertIn("已添加到审核员名单：丙", replies[0])
+
+        # 所有人可查看列表
+        _, replies = await self.command("/审核 作者", B, name="乙")
+        self.assertIn("1. 甲 (10001)", replies[0])
+        _, replies = await self.command("/审核 审核员", B, name="乙")
+        self.assertIn("1. 乙 (10002)", replies[0])
+        self.assertIn("2. 丙 (10003)", replies[0])
+
+        # 重启后自定义名单依然生效，且超时指派按自定义审核员顺序执行
+        await self.restart(admins=[D])
+        await self.submit(text="@审核 专题一")
+        self.clear_sent()
+        await self.expire(self.articles()[0])
+        self.assertEqual(self.articles()[0]["reviewer"], B)
+
+        # 移除与清空
+        _, replies = await self.command("/审核 审核员 删除 10002", D, name="丁")
+        self.assertIn("已从审核员名单移除：乙", replies[0])
+        _, replies = await self.command("/审核 作者 清空", D, name="丁")
+        self.assertIn("已清空本群文章作者名单", replies[0])
+
+    async def test_admin_register_and_set_author(self):
+        await self.restart(admins=[D], reviewers=REVIEWERS)
+        # 非管理员不可登记
+        _, replies = await self.command("/审核 登记 10001 新专题", B, name="乙")
+        self.assertIn("只有机器人主人、机器人管理员或群管理员", replies[0])
+
+        # 管理员指定作者 + 审核员直接登记并 @ 审核员
+        _, replies = await self.command(
+            "/审核 登记 新专题",
+            D,
+            name="丁",
+            segments=[harness.at(AUTHOR), harness.at(B)],
+        )
+        self.assertEqual(replies, [])
+        sent = self.sent_groups()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["message"][0], {"type": "at", "data": {"qq": B}})
+        (article,) = self.articles()
+        self.assertEqual((article["author"], article["reviewer"], article["status"], article["title"]), (AUTHOR, B, core.ASSIGNED, "新专题"))
+
+        # 管理员修改作者，禁止改成当前审核人
+        _, replies = await self.command(f"/审核 改作者 1 {B}", D, name="丁")
+        self.assertIn("新作者不能和当前审核人相同", replies[0])
+        _, replies = await self.command(f"/审核 改作者 1 {C}", D, name="丁")
+        self.assertIn("作者已由", replies[0])
+        self.assertEqual(self.articles()[0]["author"], C)
+
+        # 管理员仅指定作者登记 -> 开放认领
+        _, replies = await self.command(f"/审核 登记 {AUTHOR} 开放认领稿", D, name="丁")
+        self.assertIn("新稿件 #2：《开放认领稿》", replies[0])
+        self.assertEqual(self.articles()[1]["status"], core.OPEN)
+
+    async def test_auto_file_compare_dispatch_and_author_filter(self):
+        await self.restart(reviewers=REVIEWERS, admins=[D])
+        # 限定作者名单为 AUTHOR
+        await self.command(f"/审核 作者 添加 {AUTHOR} 甲", D, name="丁")
+        self.clear_sent()
+
+        # 非作者发文档不自动登记
+        await self.hear("", B, name="乙", mid="f0", segments=[harness.file_segment("非作者文档.docx")])
+        self.assertEqual(self.articles(), [])
+        self.assertEqual(self.replies(), [])
+
+        # 非文档文件（zip）不自动登记
+        await self.hear("", AUTHOR, name="甲", mid="f_zip", segments=[harness.file_segment("配图素材.zip")])
+        self.assertEqual(self.articles(), [])
+
+        # 作者发新文档 -> 自动登记并公告开放认领，超时按审核顺序指派
+        event = await self.hear("", AUTHOR, name="甲", mid="f1", segments=[harness.file_segment("科普第1期.docx")])
+        self.assertTrue(event.is_stopped)
+        (announce,) = self.replies()
+        self.assertIn("检测到新稿件 #1：《科普第1期》", announce)
+        self.assertEqual(self.articles()[0]["status"], core.OPEN)
+
+        # 再发同题修改稿 -> 自动比对归并，不重复派发
+        event2 = await self.hear(
+            "", AUTHOR, name="甲", mid="f2", segments=[harness.file_segment("科普第1期-修改稿v2.docx")]
+        )
+        self.assertTrue(event2.is_stopped)
+        self.assertEqual(len(self.articles()), 1)
+        self.assertIn("科普第1期-修改稿v2.docx", self.articles()[0]["revisions"])
+        (merged_reply,) = self.replies()
+        self.assertIn("已自动归并，未重复派发", merged_reply)
+
+        # 超时自动派发给审核员乙
+        await self.expire(self.articles()[0])
+        self.assertEqual(self.articles()[0]["reviewer"], B)
+
+    async def test_forward_and_llm_filter_distinguish_non_review_content(self):
+        await self.restart(reviewers=REVIEWERS)
+        # 1. 规则过滤：转发消息段、外链、转发关键词均不登记
+        await self.hear(
+            "转自公众号的一篇好文",
+            AUTHOR,
+            name="甲",
+            mid="fwd1",
+            segments=[harness.file_segment("行业观察.docx")],
+        )
+        await self.hear(
+            "https://mp.weixin.qq.com/s/test123",
+            AUTHOR,
+            name="甲",
+            mid="fwd2",
+            segments=[harness.file_segment("参考文章.pdf")],
+        )
+        await self.hear(
+            "",
+            AUTHOR,
+            name="甲",
+            mid="fwd3",
+            segments=[{"type": "forward", "data": {"id": "99"}}, harness.file_segment("转发合集.docx")],
+        )
+        self.assertEqual(self.articles(), [])
+
+        # 手动 @审核 带转发链接也会被拦截提示
+        await self.submit(text="@审核 https://example.com/repost")
+        self.assertEqual(self.articles(), [])
+        self.assertIn("疑似转发或非原创内容", self.replies()[0])
+
+        # 2. 轻模型判定为转发/非审核 -> 跳过；判定为原创稿件 -> 自动登记
+        async def fake_llm(prompt, messages, system, route):
+            if "活动通知" in prompt:
+                return '{"review": false, "reason": "行政通知非审稿"}'
+            return '{"review": true, "reason": "原创待审稿件"}'
+
+        self.host.llm_handler = fake_llm
+        await self.hear("", AUTHOR, name="甲", mid="llm1", segments=[harness.file_segment("活动通知.docx")])
+        self.assertEqual(self.articles(), [])
+
+        await self.hear("", AUTHOR, name="甲", mid="llm2", segments=[harness.file_segment("前沿科普专栏.docx")])
+        self.assertEqual(len(self.articles()), 1)
+        self.assertEqual(self.articles()[0]["title"], "前沿科普专栏")
+
+    async def test_claim_by_quoting_bot_reminder_untracked_file_or_number(self):
+        # 场景 1：引用机器人发的超时提醒消息回复「@机器人 认领」
+        await self.submit(text="@审核 《风是如何产生的》")
+        self.clear_sent()
+        self.host.platform_.messages[1064921138] = {
+            "message": [
+                {
+                    "type": "text",
+                    "data": {"text": "⚠️ #1《风是如何产生的》已超过 30 分钟无人认领，请回复「认领」认领。"},
+                }
+            ]
+        }
+        event = await self.hear(
+            " 认领",
+            B,
+            name="星海中的蓝玫瑰",
+            segments=[{"type": "reply", "data": {"id": "1064921138"}}, harness.at(harness.BOT)],
+            wake=True,
+        )
+        self.assertTrue(event.is_stopped)
+        self.assertEqual(self.articles()[0]["reviewer"], B)
+        self.assertIn("已由 星海中的蓝玫瑰 认领审核", self.replies()[0])
+
+        # 场景 2：引用群文件卡片（file_message_id 未记录）回复「认领」
+        await self.submit(text="@审核 《云是如何形成的》")
+        self.clear_sent()
+        self.host.platform_.messages[200001] = {
+            "message": [{"type": "file", "data": {"file": "云是如何形成的.docx"}}]
+        }
+        event2 = await self.hear(
+            "认领",
+            C,
+            name="丙",
+            segments=[{"type": "reply", "data": {"id": "200001"}}],
+        )
+        self.assertTrue(event2.is_stopped)
+        self.assertEqual(self.articles()[1]["reviewer"], C)
+
+        # 场景 3：直接回复「认领 #3」
+        await self.submit(text="@审核 《雨是如何降落的》")
+        self.clear_sent()
+        event3 = await self.hear("认领 #3", D, name="丁")
+        self.assertTrue(event3.is_stopped)
+        self.assertEqual(self.articles()[2]["reviewer"], D)
+
 
 class ManifestTests(unittest.TestCase):
     def test_manifest_loads_and_defaults_validate(self):
@@ -866,7 +1062,20 @@ class ManifestTests(unittest.TestCase):
         source = (PLUGIN / "main.py").read_text(encoding="utf-8")
         used = set(re.findall(r'self\.t\(\s*"(\w+)"', source))
         used |= set(re.findall(r'hint="(\w+)"', source))  # _locate 的提示键
-        used |= {"howClaimed", "howAssigned", "submitAnnounce", "submitAnnounceFree"}
+        used |= {
+            "howClaimed",
+            "howAssigned",
+            "submitAnnounce",
+            "submitAnnounceFree",
+            "autoSubmitAnnounce",
+            "autoSubmitAnnounceFree",
+            "reviewersEmpty",
+            "reviewersHeader",
+            "reviewersUsage",
+            "reviewersCleared",
+            "reviewersAdded",
+            "reviewersRemoved",
+        }
         catalogs = {}
         for locale in ("zh-CN", "en"):
             with open(PLUGIN / "locales" / f"{locale}.json", encoding="utf-8") as handle:
